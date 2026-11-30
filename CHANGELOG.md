@@ -6,7 +6,7 @@ All notable changes to OKF Clipper for Google Drive are recorded here. Versions 
 
 ### Fixed
 
-- **Connect Google Drive now works in Dia and other browsers that do not report the `Google Chrome` brand.** In 0.1.0, Dia's `chrome.identity.getAuthToken()` opened a Google error page (`invalid_request: Custom URI scheme is not supported on Chrome apps`), and closing it was treated as a user cancellation, so sign-in never fell back to the web flow. Built-in sign-in now calls `getAuthToken()` only when User-Agent Client Hints brands include `Google Chrome` (or are unavailable); every other browser goes straight to `chrome.identity.launchWebAuthFlow()` with the bundled Web OAuth client.
+- **Connect Google Drive in Dia no longer opens Google's `Custom URI scheme is not supported on Chrome apps` error page.** In 0.1.0, Dia's `chrome.identity.getAuthToken()` opened that `invalid_request` error page, and closing it was treated as a user cancellation, so sign-in never fell back to the web flow. When a browser's User-Agent Client Hints brands omit `Google Chrome` (as Dia's do) and it provides both `chrome.identity.launchWebAuthFlow()` and `chrome.identity.getRedirectURL()`, built-in sign-in now goes directly to `launchWebAuthFlow()` with the bundled Web OAuth client and never calls `getAuthToken()`. Browsers without those two APIs keep using `getAuthToken()`.
 
 ### Unchanged
 
