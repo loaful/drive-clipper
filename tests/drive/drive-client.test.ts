@@ -13,6 +13,7 @@ import {
   removeCachedChromeAuthToken,
   resolveWebAuthClientId,
   shouldFallbackToWebAuthFlow,
+  shouldTryChromeGetAuthToken,
 } from '../../src/drive/drive-client.js';
 import {
   DRIVE_FILE_SCOPE,
@@ -1207,6 +1208,230 @@ describe('DriveClient uploadArticle', () => {
         (globalThis as Record<string, unknown>).chrome = originalChrome;
       }
     }
+  });
+
+  it('routes built-in sign-in by User-Agent Client Hints brand: getAuthToken only when Google Chrome is reported', () => {
+    // Brand lists observed by the S1 runtime probe (Dia 1.58.1, Chrome 158, Ego Lite 0.6.3).
+    const diaBrands = [
+      { brand: 'Not.A/Brand', version: '24' },
+      { brand: 'Chromium', version: '158' },
+    ];
+    const chromeBrands = [
+      { brand: 'Chromium', version: '158' },
+      { brand: 'Not.A/Brand', version: '24' },
+      { brand: 'Google Chrome', version: '158' },
+    ];
+    const egoBrands = [
+      { brand: 'Not:A-Brand', version: '8' },
+      { brand: 'Chromium', version: '156' },
+      { brand: 'Google Chrome', version: '156' },
+    ];
+    const edgeBrands = [
+      { brand: 'Chromium', version: '158' },
+      { brand: 'Microsoft Edge', version: '158' },
+    ];
+
+    expect(shouldTryChromeGetAuthToken(diaBrands)).toBe(false);
+    expect(shouldTryChromeGetAuthToken(edgeBrands)).toBe(false);
+    expect(shouldTryChromeGetAuthToken(chromeBrands)).toBe(true);
+    expect(shouldTryChromeGetAuthToken(egoBrands)).toBe(true);
+    // Unknown runtimes (no User-Agent Client Hints) keep the getAuthToken-first route.
+    expect(shouldTryChromeGetAuthToken(null)).toBe(true);
+    expect(shouldTryChromeGetAuthToken([])).toBe(true);
+  });
+
+  describe('default (non-custom) sign-in routing by browser brand', () => {
+    const rawRedirectUri = 'https://olghecggjjkmmaoieghnfkjmfhfambkp.chromiumapp.org/';
+    const expectedRedirectUri = 'https://olghecggjjkmmaoieghnfkjmfhfambkp.chromiumapp.org';
+    const extensionClientId = '222-chromeext.apps.googleusercontent.com';
+    const webClientId = '111-webapp.apps.googleusercontent.com';
+
+    function installChrome(params: {
+      brands: Array<{ brand: string; version: string }> | null;
+      getAuthToken: (details: unknown) => Promise<unknown>;
+    }) {
+      const sessionStore: Record<string, unknown> = {};
+      const seenWebAuthUrls: URL[] = [];
+      const getAuthTokenSpy = vi.fn(params.getAuthToken);
+      const launchWebAuthFlowSpy = vi.fn(
+        async (details: chrome.identity.WebAuthFlowDetails) => {
+          const parsed = new URL(details.url);
+          seenWebAuthUrls.push(parsed);
+          const state = parsed.searchParams.get('state')!;
+          return `${rawRedirectUri}#access_token=web-flow-token&expires_in=3600&state=${encodeURIComponent(state)}`;
+        },
+      );
+      vi.stubGlobal(
+        'navigator',
+        params.brands === null ? {} : { userAgentData: { brands: params.brands } },
+      );
+      vi.stubGlobal('chrome', {
+        runtime: {
+          getManifest: () => ({
+            oauth2: { client_id: extensionClientId, scopes: [DRIVE_FILE_SCOPE] },
+          }),
+        },
+        identity: {
+          getAuthToken: getAuthTokenSpy,
+          getRedirectURL: () => rawRedirectUri,
+          launchWebAuthFlow: launchWebAuthFlowSpy,
+          removeCachedAuthToken: vi.fn(async () => undefined),
+          clearAllCachedAuthTokens: vi.fn(async () => undefined),
+        },
+        storage: {
+          session: {
+            get: async (key: string) =>
+              key in sessionStore ? { [key]: sessionStore[key] } : {},
+            set: async (items: Record<string, unknown>) => {
+              Object.assign(sessionStore, items);
+            },
+            remove: async (key: string) => {
+              delete sessionStore[key];
+            },
+          },
+        },
+      });
+      return { getAuthTokenSpy, launchWebAuthFlowSpy, seenWebAuthUrls };
+    }
+
+    async function restore() {
+      await clearAllCachedChromeAuthTokens();
+      vi.unstubAllGlobals();
+    }
+
+    it('skips getAuthToken in Dia and signs in through launchWebAuthFlow with the built-in Web client', async () => {
+      // Dia's getAuthToken opens a Google error popup (custom URI scheme with the
+      // Chrome Extension client) and rejects only after the user closes it.
+      const { getAuthTokenSpy, launchWebAuthFlowSpy, seenWebAuthUrls } = installChrome({
+        brands: [
+          { brand: 'Not.A/Brand', version: '24' },
+          { brand: 'Chromium', version: '158' },
+        ],
+        getAuthToken: async () => {
+          throw new Error('The user did not approve access.');
+        },
+      });
+
+      try {
+        await clearAllCachedChromeAuthTokens();
+
+        // Status checks before sign-in never open a popup or call getAuthToken.
+        await expect(
+          getChromeDriveAuthToken({ interactive: false, webAuthClientId: webClientId }),
+        ).rejects.toMatchObject({ status: 401, code: 'AUTH_REQUIRED' });
+        expect(getAuthTokenSpy).not.toHaveBeenCalled();
+        expect(launchWebAuthFlowSpy).not.toHaveBeenCalled();
+
+        const token = await getChromeDriveAuthToken({
+          interactive: true,
+          webAuthClientId: webClientId,
+        });
+        expect(token).toBe('web-flow-token');
+        expect(getAuthTokenSpy).not.toHaveBeenCalled();
+        expect(launchWebAuthFlowSpy).toHaveBeenCalledTimes(1);
+        expect(launchWebAuthFlowSpy.mock.calls[0]?.[0]).toMatchObject({ interactive: true });
+        const authUrl = seenWebAuthUrls[0]!;
+        expect(authUrl.origin + authUrl.pathname).toBe(
+          'https://accounts.google.com/o/oauth2/v2/auth',
+        );
+        expect(authUrl.searchParams.get('client_id')).toBe(webClientId);
+        expect(authUrl.searchParams.get('redirect_uri')).toBe(expectedRedirectUri);
+        expect(authUrl.searchParams.get('scope')).toBe(DRIVE_FILE_SCOPE);
+
+        // The session-cached web token serves later non-interactive checks.
+        await expect(
+          getChromeDriveAuthToken({ interactive: false, webAuthClientId: webClientId }),
+        ).resolves.toBe('web-flow-token');
+        expect(getAuthTokenSpy).not.toHaveBeenCalled();
+        expect(launchWebAuthFlowSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        await restore();
+      }
+    });
+
+    it('keeps Google Chrome on getAuthToken without launching a web auth popup', async () => {
+      const { getAuthTokenSpy, launchWebAuthFlowSpy } = installChrome({
+        brands: [
+          { brand: 'Chromium', version: '158' },
+          { brand: 'Not.A/Brand', version: '24' },
+          { brand: 'Google Chrome', version: '158' },
+        ],
+        getAuthToken: async () => ({ token: 'chrome-identity-token' }),
+      });
+
+      try {
+        await clearAllCachedChromeAuthTokens();
+        const token = await getChromeDriveAuthToken({
+          interactive: true,
+          webAuthClientId: webClientId,
+        });
+        expect(token).toBe('chrome-identity-token');
+        expect(getAuthTokenSpy).toHaveBeenCalledWith({
+          interactive: true,
+          scopes: [DRIVE_FILE_SCOPE],
+        });
+        expect(launchWebAuthFlowSpy).not.toHaveBeenCalled();
+      } finally {
+        await restore();
+      }
+    });
+
+    it('keeps the error-based fallback for Chrome-branded non-Sync browsers (Ego Lite) and unknown runtimes', async () => {
+      for (const brands of [
+        [
+          { brand: 'Not:A-Brand', version: '8' },
+          { brand: 'Chromium', version: '156' },
+          { brand: 'Google Chrome', version: '156' },
+        ],
+        null,
+      ]) {
+        const { getAuthTokenSpy, launchWebAuthFlowSpy, seenWebAuthUrls } = installChrome({
+          brands,
+          getAuthToken: async () => {
+            throw new Error('The user is not signed in.');
+          },
+        });
+        try {
+          await clearAllCachedChromeAuthTokens();
+          const token = await getChromeDriveAuthToken({
+            interactive: true,
+            webAuthClientId: webClientId,
+          });
+          expect(token).toBe('web-flow-token');
+          expect(getAuthTokenSpy).toHaveBeenCalledTimes(1);
+          expect(launchWebAuthFlowSpy).toHaveBeenCalledTimes(1);
+          expect(seenWebAuthUrls[0]?.searchParams.get('client_id')).toBe(webClientId);
+        } finally {
+          await restore();
+        }
+      }
+    });
+
+    it('routes a custom Web OAuth Client ID through launchWebAuthFlow in Dia without touching getAuthToken', async () => {
+      const { getAuthTokenSpy, seenWebAuthUrls } = installChrome({
+        brands: [
+          { brand: 'Not.A/Brand', version: '24' },
+          { brand: 'Chromium', version: '158' },
+        ],
+        getAuthToken: async () => ({ token: 'should-not-be-used' }),
+      });
+
+      try {
+        await clearAllCachedChromeAuthTokens();
+        const token = await getChromeDriveAuthToken({
+          interactive: true,
+          webAuthClientId: webClientId,
+          customWebAuthClientId: '999-byo.apps.googleusercontent.com',
+        });
+        expect(token).toBe('web-flow-token');
+        expect(getAuthTokenSpy).not.toHaveBeenCalled();
+        expect(seenWebAuthUrls.map((u) => u.searchParams.get('client_id'))).toEqual([
+          '999-byo.apps.googleusercontent.com',
+        ]);
+      } finally {
+        await restore();
+      }
+    });
   });
 
   it('automatically switches files > 4.5 MiB to uploadType=resumable (both POST create and PATCH update) while keeping <= 4.5 MiB on multipart', async () => {

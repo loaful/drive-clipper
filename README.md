@@ -84,6 +84,8 @@ The repository ships with a placeholder OAuth Client ID in `src/manifest.templat
      - **Chrome Extension** (`oauthClientId`): set Item ID to your 32-character Extension ID for Chrome's native `chrome.identity.getAuthToken()`.
      - **Web application** (`webAuthClientId`): add Authorized redirect URI `https://<extension-id>.chromiumapp.org` (no trailing slash) for Chromium browsers without Chrome Sync (Ego Lite, Brave, Arc, Dia, Edge).
 
+   Default sign-in routing: Google Chrome uses `chrome.identity.getAuthToken()` with the Chrome Extension client. Browsers whose User-Agent Client Hints brands omit `Google Chrome` (Dia, Edge, Brave, unbranded Chromium) skip `getAuthToken()` and go straight to `chrome.identity.launchWebAuthFlow()` with the Web application client, because Dia's own `getAuthToken()` opens a Google error page (`Custom URI scheme is not supported on Chrome apps`). Chrome-branded forks without Chrome Sync (Ego Lite) still try `getAuthToken()` first and fall back to `launchWebAuthFlow()` when it reports that browser sign-in is unavailable.
+
 4. Populate `config.local.json`:
 
    ```json

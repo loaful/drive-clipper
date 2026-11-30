@@ -13,6 +13,16 @@ const SCREENSHOT_DIR =
 
 const REQUIRED_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const TEST_OAUTH_CLIENT_ID = '1234567890-e2eclient.apps.googleusercontent.com';
+// User-Agent Client Hints brands observed by the S1 runtime probe.
+const GOOGLE_CHROME_UA_BRANDS = [
+  { brand: 'Chromium', version: '158' },
+  { brand: 'Not.A/Brand', version: '24' },
+  { brand: 'Google Chrome', version: '158' },
+];
+const DIA_UA_BRANDS = [
+  { brand: 'Not.A/Brand', version: '24' },
+  { brand: 'Chromium', version: '158' },
+];
 const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
 const MULTIPART_THRESHOLD_BYTES = Math.floor(4.5 * 1024 * 1024);
 
@@ -96,6 +106,8 @@ interface MockDriveServerHandle {
   sourceUrlQueries: string[];
   uploads: RecordedUpload[];
   uploadOrder: string[];
+  /** Bearer tokens seen on Drive API requests, in arrival order. */
+  bearerTokens: string[];
   close(): Promise<void>;
 }
 
@@ -585,6 +597,7 @@ async function startMockDriveServer(
   const sourceUrlQueries: string[] = [];
   const uploads: RecordedUpload[] = [];
   const uploadOrder: string[] = [];
+  const bearerTokens: string[] = [];
   const resumableSessions = new Map<string, ResumableSession>();
 
   const createItem = (item: Omit<MockDriveItem, 'id'>): MockDriveItem => {
@@ -693,6 +706,7 @@ async function startMockDriveServer(
       res.end(JSON.stringify({ error: { message: 'Missing Bearer token' } }));
       return;
     }
+    bearerTokens.push(authHeader.slice('Bearer '.length));
 
     // GET /drive/v3/files/:id (metadata or ?alt=media raw bytes)
     if (method === 'GET' && reqUrl.pathname.startsWith('/drive/v3/files/')) {
@@ -926,6 +940,7 @@ async function startMockDriveServer(
     sourceUrlQueries,
     uploads,
     uploadOrder,
+    bearerTokens,
     close: () =>
       new Promise<void>((resolve, reject) =>
         server.close((err) => (err ? reject(err) : resolve())),
@@ -1040,6 +1055,12 @@ async function createExtensionHarness(params: {
   ignoredConsoleUrls?: string[];
   initialSessionStore?: Record<string, unknown>;
   initialSignedIn?: boolean;
+  /**
+   * `navigator.userAgentData.brands` reported to the background bundle.
+   * Defaults to Google Chrome brands so auth routing models Chrome regardless
+   * of the Playwright Chromium build's own brands.
+   */
+  userAgentBrands?: Array<{ brand: string; version: string }>;
 }) {
   const { context, distBaseUrl, fixtureServer, driveServer } = params;
 
@@ -1124,6 +1145,12 @@ async function createExtensionHarness(params: {
 
   // Open the background harness page and route Drive API + DNR image requests
   const swPage = await context.newPage();
+  await swPage.addInitScript((brands) => {
+    Object.defineProperty(navigator, 'userAgentData', {
+      configurable: true,
+      get: () => ({ brands, mobile: false, platform: 'macOS' }),
+    });
+  }, params.userAgentBrands ?? GOOGLE_CHROME_UA_BRANDS);
   const swErrors: string[] = [];
   const expectedMissingImageUrls = new Set([
     `${fixtureServer.baseUrl}/media/missing-404.png`,
@@ -3194,6 +3221,74 @@ test.describe('Drive Clipper E2E (real Chromium + built dist/ artifacts)', () =>
       expect(options.pageErrors).toEqual([]);
       expect(harness.swErrors).toEqual([]);
       expect(harness.getAllArticleErrors()).toEqual([]);
+
+      await harness.close();
+    } finally {
+      await context.close();
+      await Promise.all([
+        fixtureServer.close(),
+        driveServer.close(),
+        distServer.close(),
+      ]);
+    }
+  });
+
+  test('connects Google Drive in Dia (no Google Chrome UA brand) through launchWebAuthFlow without ever calling getAuthToken, then clips with the web token', async ({
+    browser,
+  }) => {
+    const fixtureServer = await startFixtureServer();
+    const driveServer = await startMockDriveServer();
+    const distServer = await startStaticDistServer();
+    const context = await browser.newContext();
+
+    try {
+      const harness = await createExtensionHarness({
+        context,
+        distBaseUrl: distServer.baseUrl,
+        fixtureServer,
+        driveServer,
+        initialSignedIn: false,
+        userAgentBrands: DIA_UA_BRANDS,
+      });
+
+      const popup = await harness.openPopup();
+      await expect(popup.page.locator('#auth-pill-label')).toHaveText('Signed out');
+      await expect(popup.page.locator('#banner-signin-btn')).toBeVisible();
+      // Status checks while signed out must not reach Dia's broken getAuthToken popup.
+      expect(harness.recordedGetAuthTokenCalls).toEqual([]);
+      expect(harness.recordedWebAuthFlowCalls).toEqual([]);
+
+      await popup.page.locator('#banner-signin-btn').click();
+      await expect(popup.page.locator('#auth-pill-label')).toHaveText('Connected');
+      await expect(popup.page.locator('#clip-form')).toBeVisible();
+
+      expect(harness.recordedGetAuthTokenCalls).toEqual([]);
+      expect(harness.recordedWebAuthFlowCalls).toHaveLength(1);
+      const flowCall = harness.recordedWebAuthFlowCalls[0]!;
+      expect(flowCall.interactive).toBe(true);
+      expect(new URL(flowCall.url).origin + new URL(flowCall.url).pathname).toBe(
+        'https://accounts.google.com/o/oauth2/v2/auth',
+      );
+      // Placeholder E2E builds carry no build-time webAuthClientId, so the manifest client is used.
+      expect(flowCall.clientId).toBe(TEST_OAUTH_CLIENT_ID);
+      expect(flowCall.scope).toBe(REQUIRED_DRIVE_SCOPE);
+      expect(flowCall.redirectUri).toBe(
+        'https://lliikkoebahbliapkdchhdahfodpcach.chromiumapp.org',
+      );
+      expect(flowCall.state).toBeTruthy();
+
+      // Clip uses the session-cached web token for Drive calls, still with zero getAuthToken calls.
+      await popup.page.locator('#clip-submit-btn').click();
+      const queueRow = popup.page.locator('#clip-queue-list .queue-item').first();
+      await expect(queueRow).toHaveAttribute('data-status', 'done', { timeout: 20_000 });
+      expect(driveServer.uploadOrder.some((name) => name.endsWith('.md'))).toBe(true);
+      expect(driveServer.bearerTokens.length).toBeGreaterThan(0);
+      expect(new Set(driveServer.bearerTokens)).toEqual(new Set(['mock-e2e-web-auth-token']));
+      expect(harness.recordedGetAuthTokenCalls).toEqual([]);
+      expect(harness.recordedWebAuthFlowCalls).toHaveLength(1);
+
+      expect(popup.pageErrors).toEqual([]);
+      expect(harness.swErrors).toEqual([]);
 
       await harness.close();
     } finally {

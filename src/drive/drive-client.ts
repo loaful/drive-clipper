@@ -421,6 +421,53 @@ export function shouldFallbackToWebAuthFlow(errorMessage: string): boolean {
   );
 }
 
+/** User-Agent Client Hints brand entry (`navigator.userAgentData.brands`). */
+export interface UserAgentBrand {
+  brand: string;
+  version?: string;
+}
+
+const GOOGLE_CHROME_BRAND = 'Google Chrome';
+
+function readUserAgentBrands(): readonly UserAgentBrand[] | null {
+  const userAgentData = (
+    globalThis as { navigator?: { userAgentData?: { brands?: unknown } } }
+  ).navigator?.userAgentData;
+  const brands = userAgentData?.brands;
+  if (!Array.isArray(brands)) {
+    return null;
+  }
+  return brands.filter(
+    (entry): entry is UserAgentBrand =>
+      Boolean(entry) && typeof (entry as UserAgentBrand).brand === 'string',
+  );
+}
+
+/**
+ * Decides whether the built-in (non-custom) sign-in should try
+ * `chrome.identity.getAuthToken()` before `launchWebAuthFlow`.
+ *
+ * `getAuthToken()` mints tokens from the browser's Google account only in
+ * Google Chrome. Dia reports User-Agent Client Hints brands without
+ * `Google Chrome`, and its `getAuthToken()` opens a Google popup with the
+ * manifest Chrome Extension client and a custom URI scheme redirect that
+ * Google rejects (`invalid_request: Custom URI scheme is not supported on
+ * Chrome apps`). Such browsers go straight to `launchWebAuthFlow`.
+ *
+ * Returns `true` when the brands include `Google Chrome` (Chrome, and Chromium
+ * forks such as Ego Lite that report the Chrome brand and rely on the
+ * existing error-based fallback) or when brands are unavailable, which keeps
+ * the getAuthToken-first route for unknown runtimes.
+ */
+export function shouldTryChromeGetAuthToken(
+  brands: readonly UserAgentBrand[] | null = readUserAgentBrands(),
+): boolean {
+  if (brands === null || brands.length === 0) {
+    return true;
+  }
+  return brands.some((entry) => entry.brand === GOOGLE_CHROME_BRAND);
+}
+
 /**
  * Builds the Google OAuth 2.0 authorization URL for `launchWebAuthFlow`
  * strictly scoped to `https://www.googleapis.com/auth/drive.file`.
@@ -593,9 +640,11 @@ async function launchChromeDriveWebAuthFlow(options: {
  *
  * Otherwise, uses `chrome.identity.getAuthToken` when Chrome browser sign-in
  * is active, and falls back to `chrome.identity.launchWebAuthFlow` with session
- * token caching on Chromium browsers where browser sign-in is disabled (such as
- * Ego Lite, Brave, Arc, or unbranded Chromium) or when using a Web Application
- * OAuth Client ID.
+ * token caching on Chrome-branded forks where browser sign-in is disabled (such
+ * as Ego Lite) or when using a Web Application OAuth Client ID. Browsers whose
+ * User-Agent Client Hints brands omit `Google Chrome` (such as Dia, Brave, Edge,
+ * or unbranded Chromium) skip `getAuthToken` and use `launchWebAuthFlow`
+ * directly (see `shouldTryChromeGetAuthToken`).
  */
 export async function getChromeDriveAuthToken(options: {
   interactive: boolean;
@@ -655,8 +704,13 @@ export async function getChromeDriveAuthToken(options: {
     });
   }
 
+  // Browsers without the Google Chrome brand (such as Dia) cannot mint tokens
+  // through getAuthToken; route them straight to launchWebAuthFlow.
+  const useGetAuthToken =
+    hasGetAuthToken && (!hasWebAuthFlow || shouldTryChromeGetAuthToken());
+
   let getAuthTokenError: Error | null = null;
-  if (hasGetAuthToken) {
+  if (useGetAuthToken) {
     try {
       const result = await chrome.identity.getAuthToken({
         interactive: options.interactive,
@@ -679,7 +733,7 @@ export async function getChromeDriveAuthToken(options: {
   if (
     options.interactive &&
     hasWebAuthFlow &&
-    (!hasGetAuthToken ||
+    (!useGetAuthToken ||
       (getAuthTokenError !== null &&
         shouldFallbackToWebAuthFlow(getAuthTokenError.message)))
   ) {
