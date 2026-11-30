@@ -23,6 +23,7 @@ OKF Clipper for Google Drive (`drive-clipper`) is a Chrome Manifest V3 extension
 | `scripts/pack-store.mjs` | Store release packager (`npm run pack:store`): builds with `--store` into a temporary staging dir without modifying local `dist/`, validates MV3 / no `"key"` / exact `drive.file` scope / CSP / no remote scripts / no secret files, and zips into `release/okf-clipper-store-v<version>.zip` (`--allow-placeholder`, `--out <zip>` supported). |
 | `tests/` | Unit tests (`tests/core/`, `tests/background/`, `tests/drive/`, `tests/ui/`) and Playwright E2E suite (`tests/e2e/`). |
 | `PRIVACY.md`, `STORE_LISTING.md` | Chrome Web Store privacy policy (`drive.file`, zero servers/telemetry, Limited Use) and Store listing/permission justification/zero-billing GCP publishing playbook. |
+| `CHANGELOG.md` | Per-version release notes; bump `version` in `package.json`, `package-lock.json`, and `src/manifest.template.json` together. |
 
 ## Commands
 

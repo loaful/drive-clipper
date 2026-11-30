@@ -112,8 +112,8 @@ Chrome Web Store assigns its own permanent 32-character Extension ID on first up
    # Or for an initial placeholder draft before creating Store OAuth clients:
    node scripts/pack-store.mjs --allow-placeholder
    ```
-   This writes `release/okf-clipper-store-v0.1.0.zip` with `"key"` stripped and automated manifest/CSP/secret checks enabled.
-2. Open the [Chrome Web Store Developer Dashboard](https://chrome.google.com/webstore/devconsole), click **New Item**, and upload `release/okf-clipper-store-v0.1.0.zip`.
+   This writes `release/okf-clipper-store-v0.2.0.zip` with `"key"` stripped and automated manifest/CSP/secret checks enabled.
+2. Open the [Chrome Web Store Developer Dashboard](https://chrome.google.com/webstore/devconsole), click **New Item**, and upload `release/okf-clipper-store-v0.2.0.zip`.
 3. **Save as Draft** (do not submit yet).
 4. Copy the permanent 32-character **Item ID** (Store Extension ID) shown at the top of the item page.
 
@@ -144,10 +144,10 @@ In the `okf-clipper` Google Cloud project (`Google Auth Platform` > `Clients` > 
    ```bash
    npm run pack:store
    ```
-3. Verify the generated zip in `release/okf-clipper-store-v0.1.0.zip`:
+3. Verify the generated zip in `release/okf-clipper-store-v0.2.0.zip`:
    ```bash
-   unzip -l release/okf-clipper-store-v0.1.0.zip
-   unzip -p release/okf-clipper-store-v0.1.0.zip manifest.json
+   unzip -l release/okf-clipper-store-v0.2.0.zip
+   unzip -p release/okf-clipper-store-v0.2.0.zip manifest.json
    ```
    Confirm:
    - `manifest_version` is `3`
@@ -159,6 +159,6 @@ In the `okf-clipper` Google Cloud project (`Google Auth Platform` > `Clients` > 
 
 ### 6. Upload final zip and submit for review
 
-1. In the Chrome Web Store Developer Dashboard, open your Draft item and click **Package** > **Upload new package** with `release/okf-clipper-store-v0.1.0.zip`.
+1. In the Chrome Web Store Developer Dashboard, open your Draft item and click **Package** > **Upload new package** with `release/okf-clipper-store-v0.2.0.zip`.
 2. Fill in **Store listing** (title, short summary, description, category, 1280x800 screenshots, 128x128 icon) and **Privacy practices** (single purpose, permission justifications, privacy policy URL `https://github.com/loaful/drive-clipper/blob/main/PRIVACY.md`).
 3. Click **Submit for Review**.
