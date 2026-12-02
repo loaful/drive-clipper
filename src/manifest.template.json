@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "OKF Clipper for Google Drive",
   "short_name": "OKF Clipper",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Clip web pages via Defuddle into Open Knowledge Format (OKF v0.2) Markdown bundles with local images directly to Google Drive.",
   "permissions": [
     "identity",

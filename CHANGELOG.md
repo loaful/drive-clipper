@@ -2,6 +2,22 @@
 
 All notable changes to OKF Clipper for Google Drive are recorded here. Versions follow the `version` field shared by `package.json` and `src/manifest.template.json`.
 
+## 0.2.1 - 2026-12-01
+
+### Fixed
+
+- **Dia and other `launchWebAuthFlow` browsers stay connected to Google Drive.** In 0.2.0, browsers that sign in through `chrome.identity.launchWebAuthFlow()` (Dia, Chrome-branded forks without Chrome Sync such as Ego Lite, and any browser using a custom Web OAuth Client ID) dropped back to **Connect Google Drive** once the 1-hour access token expired or after a browser restart. OKF Clipper now renews an expired token silently with `prompt=none` while the browser still has an active Google session. The silent flow runs with `abortOnLoadForNonInteractive: false` and `timeoutMsForNonInteractive: 4000` so Google's JavaScript redirect can finish.
+- To make this possible, connecting Google Drive now stores a non-secret `webAuthSession` marker in `chrome.storage.local`: the OAuth client ID, whether it is a custom client, and, when Drive's `about` endpoint returns it under the existing `drive.file` scope, the Google account email, which is sent as `login_hint` so multi-account browsers pick the same account. **Sign out** or changing the custom client deletes the marker. Users upgrading from 0.2.0 have no marker yet, so they may need to click **Connect Google Drive** once more before silent renewal takes over.
+- Concurrent requests for the same OAuth client share one silent refresh, and a failed refresh suppresses repeated background attempts for 30 seconds. A Drive `401` during a clip first tries a silent refresh and falls back to the sign-in prompt only when that fails.
+- On Chromium 106-112, which reject the two non-interactive options by schema (`Unexpected property: '…'`), the silent refresh retries once without them. Other errors, such as the "User interaction required" hint from current Chromium, no longer trigger that second silent attempt.
+
+### Unchanged
+
+- No backend servers, and the only OAuth scope is still `https://www.googleapis.com/auth/drive.file`.
+- `launchWebAuthFlow` access tokens stay in memory and `chrome.storage.session` only; they are never written to `chrome.storage.local` or `sync`.
+- A fresh install or a signed-out session never attempts a silent refresh.
+- Google Chrome keeps zero-config `getAuthToken()` sign-in.
+
 ## 0.2.0 - 2026-11-30
 
 ### Fixed
