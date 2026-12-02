@@ -12,6 +12,8 @@ export const STORAGE_KEYS = {
   settings: 'driveClipper.settings',
   history: 'driveClipper.history',
   webAuthToken: 'driveClipper.webAuthToken',
+  /** Non-secret `chrome.storage.local` marker enabling `prompt=none` silent refresh. */
+  webAuthSession: 'driveClipper.webAuthSession',
   clipJobs: 'clipJobs',
 } as const;
 
