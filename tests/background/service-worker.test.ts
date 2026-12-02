@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DeclarativeNetRequestLike } from '../../src/background/image-fetcher.js';
 import {
   CONTEXT_MENU_CLIP_SELECTION_ID,
@@ -1908,5 +1908,194 @@ describe('service-worker controller', () => {
       await clearAllCachedChromeAuthTokens();
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('service-worker web auth races (Dia launchWebAuthFlow route)', () => {
+  const rawRedirectUri = 'https://olghecggjjkmmaoieghnfkjmfhfambkp.chromiumapp.org/';
+  const builtInClientId = '123456-realclient.apps.googleusercontent.com';
+  const customClientId = '777-byo.apps.googleusercontent.com';
+
+  function area(store: Record<string, unknown>) {
+    return {
+      get: async (key: string) => (key in store ? { [key]: store[key] } : {}),
+      set: async (items: Record<string, unknown>) => {
+        Object.assign(store, items);
+      },
+      remove: async (key: string) => {
+        delete store[key];
+      },
+    };
+  }
+
+  /** Each launchWebAuthFlow call can be held until the test releases it. */
+  function setup(options: { holdRevoke?: boolean } = {}) {
+    const chromeSessionStore: Record<string, unknown> = {};
+    const chromeLocalStore: Record<string, unknown> = {};
+    const holds: Array<{ details: chrome.identity.WebAuthFlowDetails; release: () => void }> = [];
+    let holdNext = false;
+    let seq = 0;
+    const launchWebAuthFlow = vi.fn(async (details: chrome.identity.WebAuthFlowDetails) => {
+      seq += 1;
+      const n = seq;
+      const parsed = new URL(details.url);
+      const clientTag = parsed.searchParams.get('client_id') === customClientId ? 'custom' : 'builtin';
+      if (holdNext) {
+        holdNext = false;
+        await new Promise<void>((resolve) => holds.push({ details, release: resolve }));
+      }
+      const state = parsed.searchParams.get('state')!;
+      const kind = details.interactive ? 'interactive' : 'silent';
+      return `${rawRedirectUri}#access_token=${clientTag}-${kind}-tok-${n}&expires_in=3600&state=${encodeURIComponent(state)}`;
+    });
+    let releaseRevoke: () => void = () => undefined;
+    const revokeStarted = vi.fn();
+    const fetchImpl: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.startsWith('https://oauth2.googleapis.com/revoke')) {
+        revokeStarted();
+        if (options.holdRevoke) {
+          await new Promise<void>((resolve) => {
+            releaseRevoke = resolve;
+          });
+        }
+        return new Response('', { status: 200 });
+      }
+      return new Response(JSON.stringify({ id: 'root-1', name: 'WebClips' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    vi.stubGlobal('navigator', {
+      userAgentData: {
+        brands: [
+          { brand: 'Not.A/Brand', version: '24' },
+          { brand: 'Chromium', version: '158' },
+        ],
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('{}', { status: 403 })),
+    );
+    vi.stubGlobal('chrome', {
+      runtime: { getManifest: () => makeConfiguredManifest(builtInClientId) },
+      identity: {
+        getAuthToken: vi.fn(async () => {
+          throw new Error('Dia must not call getAuthToken');
+        }),
+        getRedirectURL: () => rawRedirectUri,
+        launchWebAuthFlow,
+        removeCachedAuthToken: vi.fn(async () => undefined),
+        clearAllCachedAuthTokens: vi.fn(async () => undefined),
+      },
+      storage: { session: area(chromeSessionStore), local: area(chromeLocalStore) },
+    });
+
+    const controller = createServiceWorkerController({
+      fetchImpl,
+      storageSync: createMemoryStorage(),
+      storageLocal: createMemoryStorage(),
+      getManifest: () => makeConfiguredManifest(builtInClientId),
+    });
+    const expireToken = async () => {
+      const cached = chromeSessionStore[STORAGE_KEYS.webAuthToken] as { token: string } | undefined;
+      if (cached) {
+        await removeCachedChromeAuthToken(cached.token);
+      }
+    };
+    return {
+      controller,
+      launchWebAuthFlow,
+      holds,
+      holdNextFlow: () => {
+        holdNext = true;
+      },
+      chromeSessionStore,
+      chromeLocalStore,
+      expireToken,
+      revokeStarted,
+      releaseRevoke: () => releaseRevoke(),
+    };
+  }
+
+  afterEach(async () => {
+    await clearAllCachedChromeAuthTokens();
+    vi.unstubAllGlobals();
+  });
+
+  it('SIGN_OUT during a held silent refresh of ENSURE_ROOT_FOLDER does not reconnect through a popup fallback', async () => {
+    const env = setup();
+    await clearAllCachedChromeAuthTokens();
+    expect(await env.controller.handleMessage({ type: 'SIGN_IN' })).toMatchObject({ ok: true });
+    await env.expireToken();
+
+    env.holdNextFlow();
+    const folder = env.controller.handleMessage({ type: 'ENSURE_ROOT_FOLDER', folderName: 'WebClips' });
+    await vi.waitFor(() => expect(env.holds).toHaveLength(1));
+    expect(env.holds[0]!.details.interactive).toBe(false);
+    expect(await env.controller.handleMessage({ type: 'SIGN_OUT' })).toMatchObject({
+      ok: true,
+      data: { authenticated: false },
+    });
+    env.holds[0]!.release();
+
+    expect(await folder).toMatchObject({ ok: false, code: 'AUTH_REQUIRED' });
+    expect(await env.controller.handleMessage({ type: 'GET_AUTH_STATUS' })).toEqual({
+      ok: true,
+      data: { oauthConfigured: true, authenticated: false },
+    });
+    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(2);
+    expect(env.chromeLocalStore[STORAGE_KEYS.webAuthSession]).toBeUndefined();
+  });
+
+  it('a built-in SIGN_IN popup that completes after switching to a custom client cannot overwrite the new connection', async () => {
+    const env = setup();
+    await clearAllCachedChromeAuthTokens();
+
+    env.holdNextFlow();
+    const staleSignIn = env.controller.handleMessage({ type: 'SIGN_IN' });
+    await vi.waitFor(() => expect(env.holds).toHaveLength(1));
+
+    await env.controller.handleMessage({
+      type: 'UPDATE_SETTINGS',
+      patch: { customWebAuthClientId: customClientId },
+    });
+    expect(await env.controller.handleMessage({ type: 'SIGN_IN' })).toMatchObject({
+      ok: true,
+      data: { authenticated: true, usingCustomClientId: true },
+    });
+    env.holds[0]!.release();
+
+    expect(await staleSignIn).toMatchObject({ ok: false, code: 'AUTH_REQUIRED' });
+    expect(env.chromeLocalStore[STORAGE_KEYS.webAuthSession]).toEqual({
+      clientId: customClientId,
+      isCustomClient: true,
+    });
+    expect(env.chromeSessionStore[STORAGE_KEYS.webAuthToken]).toMatchObject({
+      clientId: customClientId,
+      isCustomClient: true,
+    });
+    expect(await env.controller.handleMessage({ type: 'GET_AUTH_STATUS' })).toMatchObject({
+      ok: true,
+      data: { authenticated: true, usingCustomClientId: true },
+    });
+  });
+
+  it('GET_AUTH_STATUS while SIGN_OUT waits on revocation launches no flow and reports signed out', async () => {
+    const env = setup({ holdRevoke: true });
+    await clearAllCachedChromeAuthTokens();
+    expect(await env.controller.handleMessage({ type: 'SIGN_IN' })).toMatchObject({ ok: true });
+
+    const signOut = env.controller.handleMessage({ type: 'SIGN_OUT' });
+    await vi.waitFor(() => expect(env.revokeStarted).toHaveBeenCalledTimes(1));
+    expect(await env.controller.handleMessage({ type: 'GET_AUTH_STATUS' })).toEqual({
+      ok: true,
+      data: { oauthConfigured: true, authenticated: false },
+    });
+    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(1);
+    env.releaseRevoke();
+    expect(await signOut).toMatchObject({ ok: true, data: { authenticated: false } });
   });
 });

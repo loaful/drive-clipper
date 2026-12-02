@@ -340,14 +340,27 @@ describe('launchWebAuthFlow prompt=none silent refresh', () => {
     await expectAuthRequired(builtIn(false));
     expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(3);
 
-    // An interactive SIGN_IN (silent attempt is skipped by the cooldown, popup opens)
-    // clears the cooldown, so the next expiry refreshes silently right away.
+    // An interactive SIGN_IN clears the cooldown on entry and retries silently first;
+    // when Google still needs the user, the popup opens.
+    silentOutcome = 'login_required';
+    await expect(builtIn(true)).resolves.toBe('interactive-tok-5');
+    expect(env.launchWebAuthFlow.mock.calls[3]![0].interactive).toBe(false);
+    expect(env.launchWebAuthFlow.mock.calls[4]![0].interactive).toBe(true);
+
+    // The successful interactive sign-in leaves no cooldown: the next expiry refreshes silently.
     silentOutcome = 'ok';
-    await expect(builtIn(true)).resolves.toBe('interactive-tok-4');
-    expect(env.launchWebAuthFlow.mock.calls[3]![0].interactive).toBe(true);
     await env.expireSessionToken();
-    await expect(builtIn(false)).resolves.toBe('silent-tok-5');
-    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(5);
+    await expect(builtIn(false)).resolves.toBe('silent-tok-6');
+    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(6);
+
+    // Within a fresh cooldown, an interactive SIGN_IN still bypasses it and can stay popup-free.
+    await env.expireSessionToken();
+    silentOutcome = 'offline';
+    await expectAuthRequired(builtIn(false));
+    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(7);
+    silentOutcome = 'ok';
+    await expect(builtIn(true)).resolves.toBe('silent-tok-8');
+    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(8);
   });
 
   it('never refreshes after explicit sign-out, and allowSilentRefresh: false reads only cached tokens', async () => {
@@ -496,5 +509,116 @@ describe('launchWebAuthFlow prompt=none silent refresh', () => {
     expect(new Set(seenAuth.slice(1))).toEqual(new Set(['Bearer silent-tok-2']));
     expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(2);
     expect(env.launchWebAuthFlow.mock.calls[1]![0]).toMatchObject({ interactive: false });
+  });
+});
+
+describe('launchWebAuthFlow sign-out and client-switch races', () => {
+  function deferred() {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { gate, release };
+  }
+
+  it('does not reinstall a cooldown from a silent failure that finishes after sign-out and reconnect', async () => {
+    const held = deferred();
+    let silentCalls = 0;
+    let seq = 0;
+    const env = installChrome({
+      respond: async (details, url) => {
+        seq += 1;
+        if (details.interactive) {
+          return tokenRedirect(url, `interactive-tok-${seq}`);
+        }
+        silentCalls += 1;
+        if (silentCalls === 1) {
+          await held.gate;
+          return errorRedirect(url, 'login_required');
+        }
+        return tokenRedirect(url, `silent-tok-${seq}`);
+      },
+    });
+    await clearAllCachedChromeAuthTokens();
+    await builtIn(true);
+    await env.expireSessionToken();
+
+    const stale = builtIn(false);
+    await vi.waitFor(() => expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(2));
+    await clearAllCachedChromeAuthTokens();
+    await expect(builtIn(true)).resolves.toBe('interactive-tok-3');
+    held.release();
+    await expectAuthRequired(stale);
+
+    await env.expireSessionToken();
+    await expect(builtIn(false)).resolves.toBe('silent-tok-4');
+  });
+
+  it('does not retry without options for an unrelated unexpected-property error', async () => {
+    const env = installChrome({
+      respond: async (details, url) => {
+        if (details.interactive) {
+          return tokenRedirect(url, 'interactive-tok');
+        }
+        throw new Error(
+          "Error in invocation of identity.launchWebAuthFlow: Unexpected property: 'somethingElse'.",
+        );
+      },
+    });
+    await clearAllCachedChromeAuthTokens();
+    await builtIn(true);
+    await env.expireSessionToken();
+
+    await expectAuthRequired(builtIn(false));
+    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels an interactive popup fallback when sign-out happens during the silent attempt', async () => {
+    const held = deferred();
+    let seq = 0;
+    const env = installChrome({
+      respond: async (details, url) => {
+        seq += 1;
+        if (details.interactive) {
+          return tokenRedirect(url, `interactive-tok-${seq}`);
+        }
+        await held.gate;
+        return errorRedirect(url, 'login_required');
+      },
+    });
+    await clearAllCachedChromeAuthTokens();
+    await builtIn(true);
+    await env.expireSessionToken();
+
+    const pending = builtIn(true);
+    await vi.waitFor(() => expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(2));
+    await clearAllCachedChromeAuthTokens();
+    held.release();
+
+    await expectAuthRequired(pending);
+    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(2);
+    expect(env.sessionStore[STORAGE_KEYS.webAuthToken]).toBeUndefined();
+    expect(env.localStore[STORAGE_KEYS.webAuthSession]).toBeUndefined();
+  });
+
+  it('discards an interactive popup that completes after sign-out', async () => {
+    const held = deferred();
+    const env = installChrome({
+      respond: async (details, url) => {
+        await held.gate;
+        return tokenRedirect(url, details.interactive ? 'late-popup-tok' : 'silent-tok');
+      },
+    });
+    await clearAllCachedChromeAuthTokens();
+
+    const pending = builtIn(true);
+    await vi.waitFor(() => expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(1));
+    await clearAllCachedChromeAuthTokens();
+    held.release();
+
+    await expectAuthRequired(pending);
+    expect(env.sessionStore[STORAGE_KEYS.webAuthToken]).toBeUndefined();
+    expect(env.localStore[STORAGE_KEYS.webAuthSession]).toBeUndefined();
+    await expectAuthRequired(builtIn(false));
   });
 });

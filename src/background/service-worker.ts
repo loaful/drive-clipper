@@ -73,7 +73,7 @@ export interface ServiceWorkerDependencies {
   getAuthToken?: (options: {
     interactive: boolean;
     customWebAuthClientId?: string | null;
-    /** `false` reads only cached tokens and never runs a silent refresh. */
+    /** `false` never runs a `launchWebAuthFlow` silent refresh (sign-out). */
     allowSilentRefresh?: boolean;
   }) => Promise<string>;
   revokeAuthToken?: (token: string) => Promise<void>;
@@ -1487,10 +1487,12 @@ export function createServiceWorkerController(
         currentToken = null;
       }
 
+      // Drop local sign-in state before waiting on the network revocation so
+      // a concurrent status check cannot silently reconnect meanwhile.
+      await clearAllCachedAuthTokens();
       if (currentToken) {
         await revokeAuthToken(currentToken);
       }
-      await clearAllCachedAuthTokens();
     }
 
     return {

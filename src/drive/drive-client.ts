@@ -671,12 +671,12 @@ async function fetchWebAuthLoginHint(token: string): Promise<string | undefined>
 async function rememberWebAuthSession(
   client: WebAuthClient,
   token: string,
+  generation: number,
 ): Promise<void> {
   const local = getLocalStorageArea();
   if (!local) {
     return;
   }
-  const generation = webAuthSignInGeneration;
   const loginHint = await fetchWebAuthLoginHint(token);
   if (generation !== webAuthSignInGeneration) {
     // Signed out (or switched client) while the hint was loading.
@@ -702,10 +702,9 @@ async function forgetWebAuthSession(): Promise<void> {
   }
 }
 
+/** Chromium < 113 rejects the two non-interactive options it does not know by name. */
 function isUnsupportedNonInteractiveOptionError(message: string): boolean {
-  return /abortOnLoadForNonInteractive|timeoutMsForNonInteractive|unexpected property/i.test(
-    message,
-  );
+  return /abortOnLoadForNonInteractive|timeoutMsForNonInteractive/.test(message);
 }
 
 function errorMessage(error: unknown): string {
@@ -807,7 +806,9 @@ function silentlyRefreshWebAuthToken(client: WebAuthClient): Promise<string | nu
         loginHint: session.loginHint,
       });
     } catch {
-      silentRefreshCooldownUntil.set(key, Date.now() + SILENT_WEB_AUTH_FAILURE_COOLDOWN_MS);
+      if (generation === webAuthSignInGeneration) {
+        silentRefreshCooldownUntil.set(key, Date.now() + SILENT_WEB_AUTH_FAILURE_COOLDOWN_MS);
+      }
       return null;
     }
     if (generation !== webAuthSignInGeneration) {
@@ -831,11 +832,28 @@ function silentlyRefreshWebAuthToken(client: WebAuthClient): Promise<string | nu
   return tracked;
 }
 
-async function signInWithWebAuthFlow(client: WebAuthClient): Promise<string> {
+function signedOutDuringSignInError(): DriveApiError {
+  return new DriveApiError('Google sign-in was cancelled because the extension signed out.', {
+    status: 401,
+    code: 'AUTH_REQUIRED',
+  });
+}
+
+async function signInWithWebAuthFlow(
+  client: WebAuthClient,
+  generation: number,
+): Promise<string> {
   const parsed = await runWebAuthFlow(client, { interactive: true });
+  if (generation !== webAuthSignInGeneration) {
+    throw signedOutDuringSignInError();
+  }
   await writeCachedWebAuthToken({ ...parsed, ...client });
+  if (generation !== webAuthSignInGeneration) {
+    await clearCachedWebAuthToken(parsed.token);
+    throw signedOutDuringSignInError();
+  }
   silentRefreshCooldownUntil.delete(webAuthClientKey(client));
-  await rememberWebAuthSession(client, parsed.token);
+  await rememberWebAuthSession(client, parsed.token, generation);
   return parsed.token;
 }
 
@@ -844,18 +862,30 @@ async function signInWithWebAuthFlow(client: WebAuthClient): Promise<string> {
  * refresh first (when allowed and a matching `webAuthSession` exists, so a
  * mid-clip expiry recovers without a popup), then the interactive popup when
  * `interactive` is set. Resolves `null` when neither produced a token.
+ *
+ * An interactive request clears the client's failure cooldown on entry, so an
+ * explicit sign-in always retries the silent route first. A sign-out (or a
+ * client switch) while the acquisition runs ends it with `AUTH_REQUIRED`:
+ * neither the silent result nor a fallback popup may reconnect the user.
  */
 async function acquireWebAuthFlowToken(
   client: WebAuthClient,
   options: { interactive: boolean; allowSilentRefresh: boolean },
 ): Promise<string | null> {
+  const generation = webAuthSignInGeneration;
+  if (options.interactive) {
+    silentRefreshCooldownUntil.delete(webAuthClientKey(client));
+  }
   if (options.allowSilentRefresh) {
     const refreshed = await silentlyRefreshWebAuthToken(client);
     if (refreshed) {
       return refreshed;
     }
+    if (generation !== webAuthSignInGeneration) {
+      throw signedOutDuringSignInError();
+    }
   }
-  return options.interactive ? signInWithWebAuthFlow(client) : null;
+  return options.interactive ? signInWithWebAuthFlow(client, generation) : null;
 }
 
 /**
@@ -878,8 +908,10 @@ async function acquireWebAuthFlowToken(
  *
  * On the `launchWebAuthFlow` route, an expired or missing session token is
  * renewed silently with `prompt=none` once the user has signed in
- * interactively (see `silentlyRefreshWebAuthToken`); pass
- * `allowSilentRefresh: false` to read only already-cached tokens (sign-out).
+ * interactively (see `silentlyRefreshWebAuthToken`). `allowSilentRefresh:
+ * false` disables that `launchWebAuthFlow` refresh so sign-out reads only the
+ * session-cached web token; Google Chrome's native `getAuthToken` route is
+ * unchanged, because revoking the token it returns is what removes the grant.
  */
 export async function getChromeDriveAuthToken(options: {
   interactive: boolean;
