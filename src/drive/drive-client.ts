@@ -702,9 +702,19 @@ async function forgetWebAuthSession(): Promise<void> {
   }
 }
 
-/** Chromium < 113 rejects the two non-interactive options it does not know by name. */
+/**
+ * Chromium 106-112 (promise-capable `launchWebAuthFlow`, before the 113
+ * options) rejects the two non-interactive options it does not know by name,
+ * through the extension bindings' schema error `Unexpected property:
+ * '<name>'.` (`extensions/renderer/bindings/api_invocation_errors.cc`). Only
+ * that shape counts: Chromium 113+ also names both options in its runtime
+ * `User interaction required. Try setting ...` hint, which is a real
+ * silent-auth failure that an option-less retry cannot fix.
+ */
 function isUnsupportedNonInteractiveOptionError(message: string): boolean {
-  return /abortOnLoadForNonInteractive|timeoutMsForNonInteractive/.test(message);
+  return /Unexpected property: '(?:abortOnLoadForNonInteractive|timeoutMsForNonInteractive)'/.test(
+    message,
+  );
 }
 
 function errorMessage(error: unknown): string {

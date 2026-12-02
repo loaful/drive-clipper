@@ -573,6 +573,53 @@ describe('launchWebAuthFlow sign-out and client-switch races', () => {
     expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(2);
   });
 
+  it('does not retry when Chromium 158 rejects with a runtime hint naming the non-interactive options', async () => {
+    const env = installChrome({
+      respond: async (details, url) => {
+        if (details.interactive) {
+          return tokenRedirect(url, 'interactive-tok');
+        }
+        throw new Error(
+          'User interaction required. Try setting `abortOnLoadForNonInteractive` and `timeoutMsForNonInteractive` if multiple navigations are required, or if code is used for redirects in the authorization page after it\'s loaded.',
+        );
+      },
+    });
+    await clearAllCachedChromeAuthTokens();
+    await builtIn(true);
+    await env.expireSessionToken();
+
+    await expectAuthRequired(builtIn(false));
+    // One interactive sign-in plus exactly one silent attempt: no option-less retry.
+    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(2);
+    expect(env.launchWebAuthFlow.mock.calls[1]![0]).toMatchObject({
+      interactive: false,
+      abortOnLoadForNonInteractive: false,
+      timeoutMsForNonInteractive: 4000,
+    });
+  });
+
+  it('retries once without options when the runtime rejects timeoutMsForNonInteractive by schema', async () => {
+    const env = installChrome({
+      respond: async (details, url) => {
+        if (details.interactive) {
+          return tokenRedirect(url, 'interactive-tok');
+        }
+        if ('timeoutMsForNonInteractive' in details) {
+          throw new TypeError(
+            "Error in invocation of identity.launchWebAuthFlow(identity.WebAuthFlowDetails details, function callback): Error at parameter 'details': Unexpected property: 'timeoutMsForNonInteractive'.",
+          );
+        }
+        return tokenRedirect(url, 'legacy-silent-tok');
+      },
+    });
+    await clearAllCachedChromeAuthTokens();
+    await builtIn(true);
+    await env.expireSessionToken();
+
+    await expect(builtIn(false)).resolves.toBe('legacy-silent-tok');
+    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(3);
+  });
+
   it('cancels an interactive popup fallback when sign-out happens during the silent attempt', async () => {
     const held = deferred();
     let seq = 0;
