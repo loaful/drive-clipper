@@ -2,6 +2,21 @@
 
 All notable changes to OKF Clipper for Google Drive are recorded here. Versions follow the `version` field shared by `package.json` and `src/manifest.template.json`.
 
+## 0.2.1 - 2026-12-01
+
+### Fixed
+
+- **Dia and other `launchWebAuthFlow` browsers stay connected to Google Drive.** In 0.2.0, browsers that sign in through `chrome.identity.launchWebAuthFlow()` (Dia, Chrome-branded forks without Chrome Sync such as Ego Lite, and any browser using a custom Web OAuth Client ID) dropped back to **Connect Google Drive** once the 1-hour access token expired or after a browser restart. OKF Clipper now renews an expired token silently with `prompt=none`, adding a `login_hint` for the previously connected account (read from Drive's `about` endpoint under the existing `drive.file` scope) so multi-account browsers pick the right one. The silent flow runs with `abortOnLoadForNonInteractive: false` and `timeoutMsForNonInteractive: 4000` so Google's JavaScript redirect can finish.
+- Concurrent callers share one silent refresh, a failed refresh waits 30 seconds before the next attempt, and a Drive `401` in the middle of a clip recovers with a silent refresh instead of a sign-in popup.
+- On Chromium 106-112, which reject the two non-interactive options by schema (`Unexpected property: '…'`), the silent refresh retries once without them. Other errors, such as the "User interaction required" hint from current Chromium, do not trigger that retry, so a needed sign-in prompt appears without an extra delay.
+
+### Unchanged
+
+- No backend servers, and the only OAuth scope is still `https://www.googleapis.com/auth/drive.file`.
+- Access tokens stay in memory and `chrome.storage.session` only. `chrome.storage.local` holds just a non-secret `webAuthSession` marker (client ID and optional `loginHint`), which **Sign out** or changing the custom client clears.
+- A fresh install or a signed-out session never attempts a silent refresh.
+- Google Chrome keeps zero-config `getAuthToken()` sign-in.
+
 ## 0.2.0 - 2026-11-30
 
 ### Fixed

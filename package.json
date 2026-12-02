@@ -1,6 +1,6 @@
 {
   "name": "drive-clipper",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "Chrome Manifest V3 extension that clips web pages as Markdown with images to Google Drive.",
