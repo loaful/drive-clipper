@@ -606,7 +606,7 @@ describe('launchWebAuthFlow sign-out and client-switch races', () => {
         }
         if ('timeoutMsForNonInteractive' in details) {
           throw new TypeError(
-            "Error in invocation of identity.launchWebAuthFlow(object details, optional function callback): Error at parameter 'details': Unexpected property: 'timeoutMsForNonInteractive'.",
+            "Error in invocation of identity.launchWebAuthFlow(identity.WebAuthFlowDetails details, function callback): Error at parameter 'details': Unexpected property: 'timeoutMsForNonInteractive'.",
           );
         }
         return tokenRedirect(url, 'legacy-silent-tok');
