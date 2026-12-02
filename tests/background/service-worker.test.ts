@@ -1929,7 +1929,14 @@ describe('service-worker web auth races (Dia launchWebAuthFlow route)', () => {
   }
 
   /** Each launchWebAuthFlow call can be held until the test releases it. */
-  function setup(options: { holdRevoke?: boolean } = {}) {
+  function setup(
+    options: {
+      holdRevoke?: boolean;
+      /** Chrome-branded fork whose getAuthToken falls back; each call is held until released. */
+      chromeForkGetAuthToken?: boolean;
+      holdAbout?: boolean;
+    } = {},
+  ) {
     const chromeSessionStore: Record<string, unknown> = {};
     const chromeLocalStore: Record<string, unknown> = {};
     const holds: Array<{ details: chrome.identity.WebAuthFlowDetails; release: () => void }> = [];
@@ -1967,24 +1974,45 @@ describe('service-worker web auth races (Dia launchWebAuthFlow route)', () => {
       });
     });
 
+    const getAuthTokenHolds: Array<() => void> = [];
+    const getAuthToken = vi.fn(async () => {
+      if (!options.chromeForkGetAuthToken) {
+        throw new Error('Dia must not call getAuthToken');
+      }
+      await new Promise<void>((resolve) => getAuthTokenHolds.push(resolve));
+      throw new Error('OAuth2 request failed: Service responded with error');
+    });
+    let releaseAbout: () => void = () => undefined;
+    const aboutStarted = vi.fn();
     vi.stubGlobal('navigator', {
       userAgentData: {
-        brands: [
-          { brand: 'Not.A/Brand', version: '24' },
-          { brand: 'Chromium', version: '158' },
-        ],
+        brands: options.chromeForkGetAuthToken
+          ? [
+              { brand: 'Chromium', version: '156' },
+              { brand: 'Google Chrome', version: '156' },
+            ]
+          : [
+              { brand: 'Not.A/Brand', version: '24' },
+              { brand: 'Chromium', version: '158' },
+            ],
       },
     });
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => new Response('{}', { status: 403 })),
+      vi.fn(async () => {
+        aboutStarted();
+        if (options.holdAbout) {
+          await new Promise<void>((resolve) => {
+            releaseAbout = resolve;
+          });
+        }
+        return new Response('{}', { status: 403 });
+      }),
     );
     vi.stubGlobal('chrome', {
       runtime: { getManifest: () => makeConfiguredManifest(builtInClientId) },
       identity: {
-        getAuthToken: vi.fn(async () => {
-          throw new Error('Dia must not call getAuthToken');
-        }),
+        getAuthToken,
         getRedirectURL: () => rawRedirectUri,
         launchWebAuthFlow,
         removeCachedAuthToken: vi.fn(async () => undefined),
@@ -2017,6 +2045,9 @@ describe('service-worker web auth races (Dia launchWebAuthFlow route)', () => {
       expireToken,
       revokeStarted,
       releaseRevoke: () => releaseRevoke(),
+      getAuthTokenHolds,
+      aboutStarted,
+      releaseAbout: () => releaseAbout(),
     };
   }
 
@@ -2097,5 +2128,54 @@ describe('service-worker web auth races (Dia launchWebAuthFlow route)', () => {
     expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(1);
     env.releaseRevoke();
     expect(await signOut).toMatchObject({ ok: true, data: { authenticated: false } });
+  });
+
+  it('a Chrome-fork built-in SIGN_IN held in getAuthToken does not open a popup after switching to a custom client', async () => {
+    const env = setup({ chromeForkGetAuthToken: true });
+    await clearAllCachedChromeAuthTokens();
+
+    const staleSignIn = env.controller.handleMessage({ type: 'SIGN_IN' });
+    await vi.waitFor(() => expect(env.getAuthTokenHolds).toHaveLength(1));
+
+    await env.controller.handleMessage({
+      type: 'UPDATE_SETTINGS',
+      patch: { customWebAuthClientId: customClientId },
+    });
+    expect(await env.controller.handleMessage({ type: 'SIGN_IN' })).toMatchObject({
+      ok: true,
+      data: { authenticated: true, usingCustomClientId: true },
+    });
+    env.getAuthTokenHolds[0]!();
+
+    expect(await staleSignIn).toMatchObject({ ok: false, code: 'AUTH_REQUIRED' });
+    expect(env.launchWebAuthFlow).toHaveBeenCalledTimes(1);
+    expect(env.chromeSessionStore[STORAGE_KEYS.webAuthToken]).toMatchObject({
+      clientId: customClientId,
+    });
+    expect(await env.controller.handleMessage({ type: 'GET_AUTH_STATUS' })).toMatchObject({
+      ok: true,
+      data: { authenticated: true, usingCustomClientId: true },
+    });
+  });
+
+  it('SIGN_IN whose login-hint lookup finishes after SIGN_OUT reports AUTH_REQUIRED and leaves nothing cached', async () => {
+    const env = setup({ holdAbout: true });
+    await clearAllCachedChromeAuthTokens();
+
+    const signIn = env.controller.handleMessage({ type: 'SIGN_IN' });
+    await vi.waitFor(() => expect(env.aboutStarted).toHaveBeenCalledTimes(1));
+    expect(await env.controller.handleMessage({ type: 'SIGN_OUT' })).toMatchObject({
+      ok: true,
+      data: { authenticated: false },
+    });
+    env.releaseAbout();
+
+    expect(await signIn).toMatchObject({ ok: false, code: 'AUTH_REQUIRED' });
+    expect(env.chromeSessionStore[STORAGE_KEYS.webAuthToken]).toBeUndefined();
+    expect(env.chromeLocalStore[STORAGE_KEYS.webAuthSession]).toBeUndefined();
+    expect(await env.controller.handleMessage({ type: 'GET_AUTH_STATUS' })).toEqual({
+      ok: true,
+      data: { oauthConfigured: true, authenticated: false },
+    });
   });
 });

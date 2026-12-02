@@ -1476,8 +1476,8 @@ export function createServiceWorkerController(
     if (oauthConfigured) {
       let currentToken: string | null = null;
       try {
-        // Revoke only an already-cached token; signing out must never run a
-        // silent refresh just to obtain something to revoke.
+        // Never run a launchWebAuthFlow silent refresh just to obtain something
+        // to revoke; Google Chrome's native getAuthToken route is unchanged.
         currentToken = await resolveLiveAuthToken({
           interactive: false,
           settings,

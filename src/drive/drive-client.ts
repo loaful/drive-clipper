@@ -854,6 +854,11 @@ async function signInWithWebAuthFlow(
   }
   silentRefreshCooldownUntil.delete(webAuthClientKey(client));
   await rememberWebAuthSession(client, parsed.token, generation);
+  if (generation !== webAuthSignInGeneration) {
+    // Signed out while the login hint was loading.
+    await clearCachedWebAuthToken(parsed.token);
+    throw signedOutDuringSignInError();
+  }
   return parsed.token;
 }
 
@@ -862,6 +867,8 @@ async function signInWithWebAuthFlow(
  * refresh first (when allowed and a matching `webAuthSession` exists, so a
  * mid-clip expiry recovers without a popup), then the interactive popup when
  * `interactive` is set. Resolves `null` when neither produced a token.
+ * `generation` is the sign-in generation read when the caller's acquisition
+ * began (before any native `getAuthToken` wait).
  *
  * An interactive request clears the client's failure cooldown on entry, so an
  * explicit sign-in always retries the silent route first. A sign-out (or a
@@ -871,8 +878,11 @@ async function signInWithWebAuthFlow(
 async function acquireWebAuthFlowToken(
   client: WebAuthClient,
   options: { interactive: boolean; allowSilentRefresh: boolean },
+  generation: number,
 ): Promise<string | null> {
-  const generation = webAuthSignInGeneration;
+  if (generation !== webAuthSignInGeneration) {
+    throw signedOutDuringSignInError();
+  }
   if (options.interactive) {
     silentRefreshCooldownUntil.delete(webAuthClientKey(client));
   }
@@ -919,6 +929,9 @@ export async function getChromeDriveAuthToken(options: {
   customWebAuthClientId?: string | null;
   allowSilentRefresh?: boolean;
 }): Promise<string> {
+  // Read before any await so a sign-out or client switch during the native
+  // getAuthToken wait also cancels the web auth fallback.
+  const generation = webAuthSignInGeneration;
   const allowSilentRefresh = options.allowSilentRefresh ?? true;
   const customClientId = isConfiguredOAuthClientIdValue(
     options.customWebAuthClientId,
@@ -947,6 +960,7 @@ export async function getChromeDriveAuthToken(options: {
     const customToken = await acquireWebAuthFlowToken(
       { clientId: customClientId, isCustomClient: true },
       { interactive: options.interactive, allowSilentRefresh },
+      generation,
     );
     if (customToken) {
       return customToken;
@@ -1021,6 +1035,7 @@ export async function getChromeDriveAuthToken(options: {
         : await acquireWebAuthFlowToken(
             { clientId: builtInClientId, isCustomClient: false },
             { interactive: options.interactive, allowSilentRefresh },
+            generation,
           );
     if (webToken) {
       return webToken;
