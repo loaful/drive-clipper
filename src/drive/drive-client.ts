@@ -37,6 +37,15 @@ const GOOGLE_OAUTH_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth
 const GOOGLE_REVOKE_ENDPOINT = 'https://oauth2.googleapis.com/revoke';
 const WEB_AUTH_TOKEN_EXPIRY_SKEW_MS = 60_000;
 const DEFAULT_WEB_AUTH_EXPIRES_IN_SECONDS = 3600;
+/**
+ * Budget for a `prompt=none` silent refresh. Google's consent page finishes
+ * with a JavaScript redirect (~160 ms observed in Dia), so non-interactive
+ * flows must not abort on the first page load.
+ */
+const SILENT_WEB_AUTH_TIMEOUT_MS = 4_000;
+/** Skips repeated silent refresh attempts (offline, expired Google session). */
+const SILENT_WEB_AUTH_FAILURE_COOLDOWN_MS = 30_000;
+const LOGIN_HINT_FETCH_TIMEOUT_MS = 5_000;
 
 // Google Drive v3 appProperties limits each entry to 124 UTF-8 bytes (key + value).
 const DRIVE_APP_PROPERTY_MAX_BYTES = 124;
@@ -232,7 +241,27 @@ interface CachedWebAuthToken {
   isCustomClient?: boolean;
 }
 
+/** OAuth client used by `launchWebAuthFlow`. */
+interface WebAuthClient {
+  clientId: string;
+  isCustomClient: boolean;
+}
+
+/**
+ * Non-secret marker persisted in `chrome.storage.local` after a successful
+ * interactive `launchWebAuthFlow` sign-in. It records which OAuth client the
+ * user connected (plus an optional email `login_hint`) so expired tokens can
+ * be renewed with `prompt=none`. It never holds an access token.
+ */
+export interface WebAuthSession extends WebAuthClient {
+  loginHint?: string;
+}
+
 let inMemoryWebAuthToken: CachedWebAuthToken | null = null;
+const silentRefreshCooldownUntil = new Map<string, number>();
+const inFlightSilentRefreshes = new Map<string, Promise<string | null>>();
+/** Bumped on sign-out so a silent refresh in flight cannot re-sign the user in. */
+let webAuthSignInGeneration = 0;
 
 function extractTokenValue(
   result: chrome.identity.GetAuthTokenResult | string | undefined,
@@ -277,23 +306,30 @@ export function resolveWebAuthClientId(options?: {
   return null;
 }
 
-function getSessionStorageArea():
-  | {
-      get(keys: string): Promise<Record<string, unknown>>;
-      set(items: Record<string, unknown>): Promise<void>;
-      remove(keys: string): Promise<void>;
-    }
-  | null {
+interface ExtensionStorageArea {
+  get(keys: string): Promise<Record<string, unknown>>;
+  set(items: Record<string, unknown>): Promise<void>;
+  remove(keys: string): Promise<void>;
+}
+
+function getExtensionStorageArea(
+  areaName: 'session' | 'local',
+): ExtensionStorageArea | null {
+  const area =
+    typeof chrome !== 'undefined' ? chrome.storage?.[areaName] : undefined;
   if (
-    typeof chrome !== 'undefined' &&
-    chrome.storage?.session &&
-    typeof chrome.storage.session.get === 'function' &&
-    typeof chrome.storage.session.set === 'function' &&
-    typeof chrome.storage.session.remove === 'function'
+    area &&
+    typeof area.get === 'function' &&
+    typeof area.set === 'function' &&
+    typeof area.remove === 'function'
   ) {
-    return chrome.storage.session;
+    return area;
   }
   return null;
+}
+
+function getSessionStorageArea(): ExtensionStorageArea | null {
+  return getExtensionStorageArea('session');
 }
 
 function isValidCachedWebAuthToken(
@@ -471,12 +507,17 @@ export function shouldTryChromeGetAuthToken(
 /**
  * Builds the Google OAuth 2.0 authorization URL for `launchWebAuthFlow`
  * strictly scoped to `https://www.googleapis.com/auth/drive.file`.
+ *
+ * `prompt: 'none'` asks Google to answer without any UI (silent refresh);
+ * `loginHint` pre-selects the Google account that signed in before.
  */
 export function buildGoogleWebAuthUrl(params: {
   clientId: string;
   redirectUri: string;
   state: string;
   authEndpoint?: string;
+  prompt?: 'none';
+  loginHint?: string;
 }): string {
   const url = new URL(params.authEndpoint ?? GOOGLE_OAUTH_AUTH_ENDPOINT);
   url.searchParams.set('client_id', params.clientId.trim());
@@ -484,6 +525,12 @@ export function buildGoogleWebAuthUrl(params: {
   url.searchParams.set('redirect_uri', params.redirectUri);
   url.searchParams.set('scope', DRIVE_FILE_SCOPE);
   url.searchParams.set('state', params.state);
+  if (params.prompt) {
+    url.searchParams.set('prompt', params.prompt);
+  }
+  if (params.loginHint) {
+    url.searchParams.set('login_hint', params.loginHint);
+  }
   return url.toString();
 }
 
@@ -557,56 +604,158 @@ export function parseWebAuthFlowRedirect(
   };
 }
 
-async function launchChromeDriveWebAuthFlow(options: {
-  interactive: boolean;
-  webAuthClientId?: string | null;
-  isCustomClient?: boolean;
-}): Promise<string> {
-  if (
-    typeof chrome === 'undefined' ||
-    !chrome.identity?.launchWebAuthFlow ||
-    !chrome.identity?.getRedirectURL
-  ) {
-    throw new DriveApiError('chrome.identity.launchWebAuthFlow is unavailable.', {
-      status: 401,
-      code: 'AUTH_REQUIRED',
-    });
-  }
+function webAuthClientKey(client: WebAuthClient): string {
+  return `${client.isCustomClient ? 'custom' : 'builtin'}:${client.clientId}`;
+}
 
-  const clientId = options.isCustomClient
-    ? isConfiguredOAuthClientIdValue(options.webAuthClientId)
-      ? options.webAuthClientId.trim()
-      : null
-    : resolveWebAuthClientId(
-        'webAuthClientId' in options
-          ? { webAuthClientId: options.webAuthClientId }
-          : undefined,
-      );
-  if (!clientId) {
-    throw new DriveApiError(
-      'Google OAuth Client ID is not configured. Configure a Custom Web OAuth Client ID in Settings or config.local.json.',
+function getLocalStorageArea(): ExtensionStorageArea | null {
+  return getExtensionStorageArea('local');
+}
+
+function isWebAuthSession(value: unknown): value is WebAuthSession {
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const candidate = value as Partial<WebAuthSession>;
+  return (
+    typeof candidate.clientId === 'string' &&
+    candidate.clientId.length > 0 &&
+    typeof candidate.isCustomClient === 'boolean' &&
+    (candidate.loginHint === undefined || typeof candidate.loginHint === 'string')
+  );
+}
+
+/** Reads the non-secret `webAuthSession` marker from `chrome.storage.local`. */
+export async function readWebAuthSession(): Promise<WebAuthSession | null> {
+  const local = getLocalStorageArea();
+  if (!local) {
+    return null;
+  }
+  const stored = await local.get(STORAGE_KEYS.webAuthSession);
+  const entry = stored[STORAGE_KEYS.webAuthSession];
+  return isWebAuthSession(entry) ? entry : null;
+}
+
+/**
+ * Best-effort lookup of the signed-in Google account email for `login_hint`.
+ * Uses the `drive.file` token against Drive `about` (no extra OAuth scopes);
+ * any failure just omits the hint.
+ */
+async function fetchWebAuthLoginHint(token: string): Promise<string | undefined> {
+  try {
+    const response = await globalThis.fetch(
+      `${DEFAULT_DRIVE_BASE_URL}/drive/v3/about?fields=${encodeURIComponent('user(emailAddress)')}`,
       {
-        status: 401,
-        code: 'AUTH_REQUIRED',
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(LOGIN_HINT_FETCH_TIMEOUT_MS),
       },
     );
+    if (!response.ok) {
+      return undefined;
+    }
+    const body = (await response.json()) as { user?: { emailAddress?: unknown } };
+    const email = body.user?.emailAddress;
+    return typeof email === 'string' && email.trim().length > 0
+      ? email.trim()
+      : undefined;
+  } catch {
+    return undefined;
   }
+}
 
+/**
+ * Records the `webAuthSession` marker after an interactive sign-in. Failures
+ * are ignored: the sign-in itself succeeded, and a missing marker only means
+ * the next expired token needs an interactive sign-in again.
+ */
+async function rememberWebAuthSession(
+  client: WebAuthClient,
+  token: string,
+): Promise<void> {
+  const local = getLocalStorageArea();
+  if (!local) {
+    return;
+  }
+  const generation = webAuthSignInGeneration;
+  const loginHint = await fetchWebAuthLoginHint(token);
+  if (generation !== webAuthSignInGeneration) {
+    // Signed out (or switched client) while the hint was loading.
+    return;
+  }
+  const session: WebAuthSession = loginHint ? { ...client, loginHint } : { ...client };
+  try {
+    await local.set({ [STORAGE_KEYS.webAuthSession]: session });
+  } catch {
+    // See function comment: the marker is an optimization, never required.
+  }
+}
+
+async function forgetWebAuthSession(): Promise<void> {
+  const local = getLocalStorageArea();
+  if (!local) {
+    return;
+  }
+  try {
+    await local.remove(STORAGE_KEYS.webAuthSession);
+  } catch {
+    // Sign-out continues; the generation bump still blocks in-flight refreshes.
+  }
+}
+
+function isUnsupportedNonInteractiveOptionError(message: string): boolean {
+  return /abortOnLoadForNonInteractive|timeoutMsForNonInteractive|unexpected property/i.test(
+    message,
+  );
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Runs one `launchWebAuthFlow` round trip and returns the parsed token.
+ * Silent mode adds `prompt=none` (+ `login_hint`) and keeps the flow alive
+ * for Google's JavaScript redirect, retrying once without the Chrome 113+
+ * options when an older runtime rejects them.
+ */
+async function runWebAuthFlow(
+  client: WebAuthClient,
+  mode: { interactive: true } | { interactive: false; loginHint?: string },
+): Promise<CachedWebAuthToken> {
   const redirectUri = normalizeWebAuthRedirectUri(
     chrome.identity.getRedirectURL(),
   );
   const state = crypto.randomUUID();
-  const authUrl = buildGoogleWebAuthUrl({ clientId, redirectUri, state });
+  const url = buildGoogleWebAuthUrl({
+    clientId: client.clientId,
+    redirectUri,
+    state,
+    ...(mode.interactive
+      ? {}
+      : { prompt: 'none' as const, loginHint: mode.loginHint }),
+  });
 
   let responseUrl: string | undefined;
   try {
-    responseUrl = await chrome.identity.launchWebAuthFlow({
-      url: authUrl,
-      interactive: options.interactive,
-    });
+    if (mode.interactive) {
+      responseUrl = await chrome.identity.launchWebAuthFlow({ url, interactive: true });
+    } else {
+      try {
+        responseUrl = await chrome.identity.launchWebAuthFlow({
+          url,
+          interactive: false,
+          abortOnLoadForNonInteractive: false,
+          timeoutMsForNonInteractive: SILENT_WEB_AUTH_TIMEOUT_MS,
+        });
+      } catch (error) {
+        if (!isUnsupportedNonInteractiveOptionError(errorMessage(error))) {
+          throw error;
+        }
+        responseUrl = await chrome.identity.launchWebAuthFlow({ url, interactive: false });
+      }
+    }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new DriveApiError(`Google web sign-in failed: ${message}`, {
+    throw new DriveApiError(`Google web sign-in failed: ${errorMessage(error)}`, {
       status: 401,
       code: 'AUTH_REQUIRED',
     });
@@ -619,13 +768,94 @@ async function launchChromeDriveWebAuthFlow(options: {
     });
   }
 
-  const parsed = parseWebAuthFlowRedirect(responseUrl, state);
-  await writeCachedWebAuthToken({
-    ...parsed,
-    clientId,
-    isCustomClient: Boolean(options.isCustomClient),
+  return parseWebAuthFlowRedirect(responseUrl, state);
+}
+
+/**
+ * Renews an expired `launchWebAuthFlow` token without UI (`prompt=none`).
+ *
+ * Runs only when the `webAuthSession` marker matches `client`, so a fresh
+ * install or an explicit sign-out never refreshes. Concurrent callers share
+ * one flow per client. Any failure (expired Google session, revoked consent,
+ * offline, timeout) resolves `null` and starts a short per-client cooldown so
+ * repeated status checks do not each wait for the timeout.
+ */
+function silentlyRefreshWebAuthToken(client: WebAuthClient): Promise<string | null> {
+  const key = webAuthClientKey(client);
+  const inFlight = inFlightSilentRefreshes.get(key);
+  if (inFlight) {
+    return inFlight;
+  }
+  if ((silentRefreshCooldownUntil.get(key) ?? 0) > Date.now()) {
+    return Promise.resolve(null);
+  }
+
+  const generation = webAuthSignInGeneration;
+  const refresh = (async (): Promise<string | null> => {
+    const session = await readWebAuthSession().catch(() => null);
+    if (
+      !session ||
+      session.clientId !== client.clientId ||
+      session.isCustomClient !== client.isCustomClient
+    ) {
+      return null;
+    }
+    let parsed: CachedWebAuthToken;
+    try {
+      parsed = await runWebAuthFlow(client, {
+        interactive: false,
+        loginHint: session.loginHint,
+      });
+    } catch {
+      silentRefreshCooldownUntil.set(key, Date.now() + SILENT_WEB_AUTH_FAILURE_COOLDOWN_MS);
+      return null;
+    }
+    if (generation !== webAuthSignInGeneration) {
+      return null;
+    }
+    await writeCachedWebAuthToken({ ...parsed, ...client });
+    if (generation !== webAuthSignInGeneration) {
+      // Signed out while the token was being cached: drop it again.
+      await clearCachedWebAuthToken(parsed.token);
+      return null;
+    }
+    return parsed.token;
+  })();
+
+  const tracked = refresh.finally(() => {
+    if (inFlightSilentRefreshes.get(key) === tracked) {
+      inFlightSilentRefreshes.delete(key);
+    }
   });
+  inFlightSilentRefreshes.set(key, tracked);
+  return tracked;
+}
+
+async function signInWithWebAuthFlow(client: WebAuthClient): Promise<string> {
+  const parsed = await runWebAuthFlow(client, { interactive: true });
+  await writeCachedWebAuthToken({ ...parsed, ...client });
+  silentRefreshCooldownUntil.delete(webAuthClientKey(client));
+  await rememberWebAuthSession(client, parsed.token);
   return parsed.token;
+}
+
+/**
+ * Token acquisition for the `launchWebAuthFlow` route: a silent `prompt=none`
+ * refresh first (when allowed and a matching `webAuthSession` exists, so a
+ * mid-clip expiry recovers without a popup), then the interactive popup when
+ * `interactive` is set. Resolves `null` when neither produced a token.
+ */
+async function acquireWebAuthFlowToken(
+  client: WebAuthClient,
+  options: { interactive: boolean; allowSilentRefresh: boolean },
+): Promise<string | null> {
+  if (options.allowSilentRefresh) {
+    const refreshed = await silentlyRefreshWebAuthToken(client);
+    if (refreshed) {
+      return refreshed;
+    }
+  }
+  return options.interactive ? signInWithWebAuthFlow(client) : null;
 }
 
 /**
@@ -645,12 +875,19 @@ async function launchChromeDriveWebAuthFlow(options: {
  * User-Agent Client Hints brands omit `Google Chrome` (such as Dia, Brave, Edge,
  * or unbranded Chromium) skip `getAuthToken` and use `launchWebAuthFlow`
  * directly (see `shouldTryChromeGetAuthToken`).
+ *
+ * On the `launchWebAuthFlow` route, an expired or missing session token is
+ * renewed silently with `prompt=none` once the user has signed in
+ * interactively (see `silentlyRefreshWebAuthToken`); pass
+ * `allowSilentRefresh: false` to read only already-cached tokens (sign-out).
  */
 export async function getChromeDriveAuthToken(options: {
   interactive: boolean;
   webAuthClientId?: string | null;
   customWebAuthClientId?: string | null;
+  allowSilentRefresh?: boolean;
 }): Promise<string> {
+  const allowSilentRefresh = options.allowSilentRefresh ?? true;
   const customClientId = isConfiguredOAuthClientIdValue(
     options.customWebAuthClientId,
   )
@@ -675,17 +912,16 @@ export async function getChromeDriveAuthToken(options: {
       });
     }
 
-    if (!options.interactive) {
-      throw new DriveApiError('User is not signed in.', {
-        status: 401,
-        code: 'AUTH_REQUIRED',
-      });
+    const customToken = await acquireWebAuthFlowToken(
+      { clientId: customClientId, isCustomClient: true },
+      { interactive: options.interactive, allowSilentRefresh },
+    );
+    if (customToken) {
+      return customToken;
     }
-
-    return launchChromeDriveWebAuthFlow({
-      interactive: true,
-      webAuthClientId: customClientId,
-      isCustomClient: true,
+    throw new DriveApiError('User is not signed in.', {
+      status: 401,
+      code: 'AUTH_REQUIRED',
     });
   }
 
@@ -730,20 +966,33 @@ export async function getChromeDriveAuthToken(options: {
     }
   }
 
-  if (
-    options.interactive &&
+  const useWebAuthFlow =
     hasWebAuthFlow &&
     (!useGetAuthToken ||
       (getAuthTokenError !== null &&
-        shouldFallbackToWebAuthFlow(getAuthTokenError.message)))
-  ) {
-    return launchChromeDriveWebAuthFlow({
-      interactive: true,
-      ...('webAuthClientId' in options
+        shouldFallbackToWebAuthFlow(getAuthTokenError.message)));
+  if (useWebAuthFlow) {
+    const builtInClientId = resolveWebAuthClientId(
+      'webAuthClientId' in options
         ? { webAuthClientId: options.webAuthClientId }
-        : {}),
-      isCustomClient: false,
-    });
+        : undefined,
+    );
+    if (builtInClientId === null && options.interactive) {
+      throw new DriveApiError(
+        'Google OAuth Client ID is not configured. Configure a Custom Web OAuth Client ID in Settings or config.local.json.',
+        { status: 401, code: 'AUTH_REQUIRED' },
+      );
+    }
+    const webToken =
+      builtInClientId === null
+        ? null
+        : await acquireWebAuthFlowToken(
+            { clientId: builtInClientId, isCustomClient: false },
+            { interactive: options.interactive, allowSilentRefresh },
+          );
+    if (webToken) {
+      return webToken;
+    }
   }
 
   if (getAuthTokenError instanceof DriveApiError) {
@@ -769,7 +1018,17 @@ export async function removeCachedChromeAuthToken(token: string): Promise<void> 
   }
 }
 
+/**
+ * Signs the extension out of every cached token source: the session-cached
+ * web token, the `webAuthSession` silent-refresh marker, the silent refresh
+ * cooldowns, and Chrome's identity cache. Silent refreshes still in flight
+ * are discarded instead of re-signing the user in.
+ */
 export async function clearAllCachedChromeAuthTokens(): Promise<void> {
+  webAuthSignInGeneration += 1;
+  inFlightSilentRefreshes.clear();
+  silentRefreshCooldownUntil.clear();
+  await forgetWebAuthSession();
   await clearCachedWebAuthToken();
   if (
     typeof chrome === 'undefined' ||

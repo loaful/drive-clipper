@@ -35,8 +35,10 @@ All uploads go directly from your browser to the Google Drive API (`https://www.
 OKF Clipper stores settings and short-lived operational state locally in Chrome extension storage:
 
 - **`chrome.storage.sync`**: Save folder name (`rootFolderName`), created Google Drive folder ID (`rootFolderId`), default tags (`defaultTags`), last-used popup tags (`stickyTags`), YAML frontmatter toggle preferences, image size/concurrency settings, and an optional user-supplied Web Application OAuth Client ID (`customWebAuthClientId`).
-- **`chrome.storage.local`**: Up to 10 recent clip entries (title, source URL, Google Drive folder link, clip timestamp, image count, and warning count) shown in the popup's Recent clips list.
+- **`chrome.storage.local`**: Up to 10 recent clip entries (title, source URL, Google Drive folder link, clip timestamp, image count, and warning count) shown in the popup's Recent clips list. When you sign in through the browser web auth flow (browsers such as Dia, or a custom OAuth Client ID), it also keeps a small non-secret sign-in marker (`webAuthSession`): the OAuth Client ID you connected and, when available, your Google account email address as a sign-in hint. The email is read from the Google Drive API (`about.user.emailAddress`) with the same `drive.file` token; no extra OAuth scope is requested. This marker never contains an access token.
 - **`chrome.storage.session`**: Active and recent background clip queue items (`clipJobs`, capped at 20) and, when using the browser web auth flow, a short-lived OAuth access token. Session storage is cleared automatically when the browser session ends or when you sign out.
+
+When that short-lived token expires (about one hour) or the browser restarts, OKF Clipper renews it with a silent refresh: it asks Google again with `prompt=none` inside a hidden `chrome.identity.launchWebAuthFlow` window, using your existing Google browser session. This happens only after you have signed in yourself and the `webAuthSession` marker exists. Nothing is shown and nothing goes through any developer server; if Google needs you to sign in again, the extension simply shows you as signed out. Signing out, or changing the custom OAuth Client ID, deletes the marker, so the extension never refreshes silently after that.
 
 ## No remote code or third-party sharing
 
@@ -53,7 +55,7 @@ OKF Clipper's use and transfer of information received from Google APIs to any o
 
 You stay in full control of your authorization and saved files:
 
-1. **Sign out inside the extension:** Open OKF Clipper Settings and click **Sign out**. This revokes the active OAuth token with Google and clears cached tokens from Chrome.
+1. **Sign out inside the extension:** Open OKF Clipper Settings and click **Sign out**. This revokes the active OAuth token with Google, clears cached tokens from Chrome, and deletes the `webAuthSession` sign-in marker so no silent refresh runs afterwards.
 2. **Revoke access in Google Account:** Visit [Google Account Third-Party Connections](https://myaccount.google.com/permissions), select **OKF Clipper for Google Drive**, and remove access.
 3. **Delete saved clips:** Delete the `WebClips` folder (or any individual clip subfolder) directly in your Google Drive.
 4. **Delete local browser data:** Remove OKF Clipper from `chrome://extensions` to delete all local and synced extension storage.

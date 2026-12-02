@@ -73,6 +73,8 @@ export interface ServiceWorkerDependencies {
   getAuthToken?: (options: {
     interactive: boolean;
     customWebAuthClientId?: string | null;
+    /** `false` reads only cached tokens and never runs a silent refresh. */
+    allowSilentRefresh?: boolean;
   }) => Promise<string>;
   revokeAuthToken?: (token: string) => Promise<void>;
   clearAllCachedAuthTokens?: () => Promise<void>;
@@ -620,15 +622,17 @@ export function createServiceWorkerController(
   const resolveLiveAuthToken = async (options: {
     interactive: boolean;
     settings?: ExtensionSettings;
+    allowSilentRefresh?: false;
   }): Promise<string> => {
     const settings = options.settings ?? (await getSettings());
     const customWebAuthClientId = settings.customWebAuthClientId;
-    return customWebAuthClientId
-      ? getAuthToken({
-          interactive: options.interactive,
-          customWebAuthClientId,
-        })
-      : getAuthToken({ interactive: options.interactive });
+    return getAuthToken({
+      interactive: options.interactive,
+      ...(customWebAuthClientId ? { customWebAuthClientId } : {}),
+      ...(options.allowSilentRefresh === false
+        ? { allowSilentRefresh: false }
+        : {}),
+    });
   };
 
   const driveClient =
@@ -1472,9 +1476,12 @@ export function createServiceWorkerController(
     if (oauthConfigured) {
       let currentToken: string | null = null;
       try {
+        // Revoke only an already-cached token; signing out must never run a
+        // silent refresh just to obtain something to revoke.
         currentToken = await resolveLiveAuthToken({
           interactive: false,
           settings,
+          allowSilentRefresh: false,
         });
       } catch {
         currentToken = null;
